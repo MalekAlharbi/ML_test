@@ -1,118 +1,181 @@
-import io
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 import pandas as pd
 import numpy as np
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 from hijri_converter import Gregorian
+import io
 
-app = FastAPI(
-    title="Mawsem AI - Absolute Ramadan Seasonality",
-    description="High-Accuracy Ramadan Peak Alignment API",
-    version="2.0",
-)
-
-HIJRI_MONTHS_AR = {
-    1: "محرم", 2: "صفر", 3: "ربيع الأول", 4: "ربيع الآخر",
-    5: "جمادى الأولى", 6: "جمادى الآخرة", 7: "رجب", 8: "شعبان",
-    9: "رمضان", 10: "شوال", 11: "ذو القعدة", 12: "ذو الحجة"
-}
+app = FastAPI(title="Mawsem AI Forecasting Service")
 
 
-class ForecastRequest(BaseModel):
-    csv_data: str
-    predictionTime: int = 354
+def meladi_to_hijri_month(date_str):
+    """
+    Convert Gregorian date string to Hijri (YYYY-MM) format based on Umm al-Qura calendar.
+    """
+    try:
+        dt = pd.to_datetime(date_str)
+        # Read the actual date directly since the Seeder is now accurate based on the Hijri calendar
+        hijri_date = Gregorian(dt.year, dt.month, dt.day).to_hijri()
+        return f"{hijri_date.year}-{hijri_date.month:02d}"
+    except Exception:
+        return None
 
 
 @app.post("/forecast")
-def forecast(request: ForecastRequest):
-    if not request.csv_data.strip():
-        raise HTTPException(status_code=400, detail="No csv provided")
-
+async def get_forecast(
+        file: UploadFile = File(...),
+        predictionTime: int = Form(30)  # Requested days or periods
+):
+    # 1. Read the transmitted CSV file from Laravel in memory
     try:
-        # 1. قراءة وتنظيف البيانات التاريخية
-        df = pd.read_csv(io.StringIO(request.csv_data.strip()))
-        df.columns = df.columns.str.strip()
-        df["sale_date"] = pd.to_datetime(df["sale_date"])
+        contents = await file.read()
+        df = pd.read_csv(io.BytesIO(contents))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Error reading CSV file: {str(e)}")
 
-        # 2. استخراج الشهور الهجرية الحقيقية لكل عملية بيع بالماضي
-        df["h_month"] = df["sale_date"].apply(lambda x: Gregorian(x.year, x.month, x.day).to_hijri().month)
+    # Validate required columns
+    required_columns = {'sale_date', 'product_sku', 'quantity'}
+    if not required_columns.issubset(df.columns):
+        raise HTTPException(status_code=400, detail="CSV must contain sale_date, product_sku, and quantity")
 
-        # حساب متوسط المبيعات الفعلي التاريخي لكل شهر هجري (لفهم طبيعة كل شهر بدقة)
-        # هذا يضمن معرفة الموديل أن شهر 9 (رمضان) تاريخياً هو الأقوى على الإطلاق
-        monthly_pattern = df.groupby("h_month")["quantity"].sum().to_dict()
+    if df.empty:
+        raise HTTPException(status_code=400, detail="Provided CSV file is empty.")
 
-        # إذا لم تكن بعض الشهور موجودة في التاريخ نضع لها قيمة افتراضية منخفضة
-        for m in range(1, 13):
-            if m not in monthly_pattern:
-                monthly_pattern[m] = df["quantity"].median() * 30
+    # 2. Data Engineering for the Hijri Calendar
+    df['hijri_month'] = df['sale_date'].apply(meladi_to_hijri_month)
+    df = df.dropna(subset=['hijri_month'])
 
-        # إيجاد القيمة الإجمالية للمبيعات لتغذية الـ Baseline الخاص بـ SARIMAX
-        df["year_month"] = df["sale_date"].dt.to_period("M")
-        historical_baseline = df.groupby("year_month")["quantity"].sum().values
+    # Aggregate sales monthly (Hijri) to capture Ramadan and Hajj seasons accurately
+    monthly_series = df.groupby('hijri_month')['quantity'].sum().sort_index()
 
-        # 3. تدريب السلسلة الأساسية لتوقع الاتجاه العام للمتجر (Trend) صعوداً أو هبوطاً
-        model = SARIMAX(historical_baseline, order=(1, 1, 0), enforce_stationarity=False, enforce_invertibility=False)
+    # Validate sufficient data for seasonal SARIMA (Requires at least 12 Hijri months)
+    if len(monthly_series) < 12:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Available Hijri monthly data ({len(monthly_series)} months) is insufficient for seasonal SARIMA. At least 12 Hijri months are required."
+        )
+
+    # 3. Build and train the SARIMA model
+    # Seasonality m=12 because aggregation is now based on Hijri months.
+    # Order (0,0,0) and Seasonal Order (1,0,0,12) are optimal configuration for pure seasonal data.
+    try:
+        model = SARIMAX(
+            monthly_series.values,
+            order=(0, 0, 0),
+            seasonal_order=(1, 0, 0, 12),
+            enforce_stationarity=False,
+            enforce_invertibility=False
+        )
         model_fit = model.fit(disp=False)
-        future_trend = model_fit.forecast(steps=12)
-        future_trend = np.clip(future_trend, 0, None)
 
-        # 4. جلب تاريخ اليوم بالتقويم الهجري لبناء خطة المستقبل
-        today_miladi = pd.Timestamp.now()
-        h_today = Gregorian(today_miladi.year, today_miladi.month, today_miladi.day).to_hijri()
-        current_h_month = h_today.month
-        current_h_year = h_today.year
+        steps = 12
+        forecast_values = model_fit.forecast(steps=steps)
+        forecast_values = np.clip(forecast_values, 0, None)  # Prevent negative sales values
 
-        months_output = {}
-        global_median = df["quantity"].median() * 30
+        # 4. Prepare future Hijri dates for the response
+        last_hijri = monthly_series.index[-1]
+        last_year, last_month = map(int, last_hijri.split('-'))
 
-        # 5. دمج الاتجاه العام مع النمط الهجري الصارم (توجيه الذروة لرمضان حتماً)
-        for i in range(12):
-            future_month = current_h_month + i
-            future_year = current_h_year
+        forecast_output = []
+        current_year = last_year
+        current_month = last_month
 
-            while future_month > 12:
-                future_month -= 12
-                future_year += 1
+        for val in forecast_values:
+            current_month += 1
+            if current_month > 12:
+                current_month = 1
+                current_year += 1
 
-            month_key = f"month_{future_month}_{future_year}"
-
-            # حساب وزن هذا الشهر بناءً على أدائه التاريخي الهجري
-            month_weight = monthly_pattern.get(future_month, global_median)
-            ramadan_total_historical = monthly_pattern.get(9, global_median * 5)
-
-            # معادلة موازنة دقيقة لمنع تضخم شوال أو بقية الشهور فوق رمضان
-            if future_month == 9:
-                # رمضان يحصل على الذروة التاريخية الكاملة مضافاً إليها معامل النمو المستقبلي
-                total_month_qty = int(max(ramadan_total_historical, month_weight))
-            else:
-                # بقية الشهور تُهذب وتُربط بحجمها الطبيعي المنخفض تاريخياً دون طفرات وافدة
-                total_month_qty = int(min(month_weight, ramadan_total_historical * 0.3))
-
-            # تفكيك كمية الشهر على الأيام لعرضها بانسيابية في الواجهة
-            days_in_month = 29
-            daily_qty = round(total_month_qty / days_in_month, 1)
-            days_dict = {}
-
-            for d in range(1, days_in_month + 1):
-                days_dict[str(d)] = int(np.ceil(daily_qty)) if d <= (total_month_qty % days_in_month) else int(
-                    np.floor(daily_qty))
-
-            months_output[month_key] = {
-                "month_name": HIJRI_MONTHS_AR[future_month],
-                "year": future_year,
-                "total_prediction": total_month_qty,
-                "days": days_dict
-            }
-
-        sku_col = 'product_sku' if 'product_sku' in df.columns else 'sku'
+            forecast_output.append({
+                "month_hijri": f"{current_year}-{current_month:02d}",
+                "expected_sales": int(round(val))
+            })
 
         return {
             "status": "success",
-            "product_sku": int(df[sku_col].values[0]),
-            "calendar": "um_alqura",
-            "months": months_output
+            "sku": str(df['product_sku'].iloc[0]),
+            "months": forecast_output
         }
 
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Execution Error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Model training or forecasting failed: {str(e)}")
+
+
+@app.post("/dashboard")
+async def get_dashboard_summary(file: UploadFile = File(...)):
+    """
+    Generate analytical insights and summary KPIs for the main dashboard
+    based on the store's entire historical sales CSV data.
+    """
+    # 1. Read the transmitted CSV file from Laravel in memory
+    try:
+        contents = await file.read()
+        df = pd.read_csv(io.BytesIO(contents))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Error reading CSV file: {str(e)}")
+
+    # Validate required columns
+    required_columns = {'sale_date', 'product_sku', 'quantity'}
+    if not required_columns.issubset(df.columns):
+        raise HTTPException(status_code=400, detail="CSV must contain sale_date, product_sku, and quantity")
+
+    if df.empty:
+        raise HTTPException(status_code=400, detail="Provided CSV file is empty.")
+
+    try:
+        # 1. Data Engineering & Transformation
+        df['hijri_month'] = df['sale_date'].apply(meladi_to_hijri_month)
+        df = df.dropna(subset=['hijri_month'])
+
+        # 2. Calculate Main KPIs (Correct & Working)
+        total_sales_quantity = int(df['quantity'].sum())
+
+        monthly_grouped = df.groupby('hijri_month')['quantity'].sum()
+        monthly_average = int(round(monthly_grouped.mean())) if not monthly_grouped.empty else 0
+        peak_hijri_month = str(monthly_grouped.idxmax()) if not monthly_grouped.empty else "N/A"
+
+        product_grouped = df.groupby('product_sku')['quantity'].sum()
+        top_product_sku = str(product_grouped.idxmax()) if not product_grouped.empty else "N/A"
+        top_product_qty = int(product_grouped.max()) if not product_grouped.empty else 0
+
+        # 3. FIX: Calculate Seasonal Insights correctly
+        # First, get the TOTAL sales for each unique Hijri month in history (e.g., "1445-09": 12000, "1446-09": 14000)
+        total_per_hijri_month = df.groupby('hijri_month')['quantity'].sum().reset_index()
+
+        # Extract the pure month number from the unique Hijri month string
+        total_per_hijri_month['month_num'] = total_per_hijri_month['hijri_month'].apply(lambda x: int(x.split('-')[1]))
+
+        # Now, average the totals across different years for each month number
+        seasonal_averages = total_per_hijri_month.groupby('month_num')['quantity'].mean()
+
+        ramadan_avg = int(round(seasonal_averages.get(9, 0)))
+        hajj_avg = int(round(seasonal_averages.get(12, 0)))
+
+        # Calculate average for regular months (excluding Ramadan 9 and Hajj 12)
+        regular_months = seasonal_averages.drop([9, 12], errors='ignore')
+        regular_avg = int(round(regular_months.mean())) if not regular_months.empty else 0
+
+        return {
+            "status": "success",
+            "kpis": {
+                "total_sales_quantity": total_sales_quantity,
+                "monthly_average": monthly_average,
+                "peak_hijri_month": peak_hijri_month,
+                "top_performing_product": {
+                    "sku": top_product_sku,
+                    "total_quantity_sold": top_product_qty
+                }
+            },
+            "seasonal_insights": {
+                "ramadan_season_average": ramadan_avg,
+                "hajj_season_average": hajj_avg,
+                "regular_months_average": regular_avg
+            }
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate dashboard metrics: {str(e)}")
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="127.0.0.1", port=8001, reload=True)
